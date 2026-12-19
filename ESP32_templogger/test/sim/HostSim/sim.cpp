@@ -5,10 +5,17 @@
 #include "ETH.h"
 #include "WiFi.h"
 #include "HTTPClient.h"
+#include "ModbusClientRTU.h"
+#include "ModbusClientTCP.h"
 #include "OneWire.h"
+#include "Preferences.h"
+#include "esp_mac.h"
+#include "esp_random.h"
 #include "esp_task_wdt.h"
+#include "esp_timer.h"
 
 SimSerial      Serial;
+HardwareSerial Serial1;
 NetworkManager Network;
 ETHClass       ETH;
 
@@ -27,6 +34,16 @@ static std::map<uint8_t, OneWireBus> g_buses;
 static std::vector<HttpRequest> g_http;
 static std::function<HttpResponse(const HttpRequest &)> g_httpHandler;
 static std::string g_httpDump;
+static Rs485    g_rs485;
+static Device   g_device;
+static std::map<std::string, std::map<std::string, std::string>> g_nvs;
+
+static void resetWdt() {
+  g_wdt = Wdt();
+  // Der Arduino-Core startet den Task-Watchdog bereits beim Booten (Standard 5 s).
+  g_wdt.configured = true;
+  g_wdt.timeoutMs  = 5000;
+}
 
 void reset(uint32_t startMs) {
   g_ms = g_bootMs = startMs;
@@ -34,14 +51,34 @@ void reset(uint32_t startMs) {
   g_ntp = Ntp();
   g_eth = Eth();
   wifi() = Wifi();
-  g_wdt = Wdt();
-  // Der Arduino-Core startet den Task-Watchdog bereits beim Booten (Standard 5 s).
-  g_wdt.configured = true;
-  g_wdt.timeoutMs  = 5000;
+  resetWdt();
   g_gateway = Gateway();
+  g_rs485   = Rs485();
+  Serial1   = HardwareSerial();
+  g_device  = Device();
+  g_nvs.clear();
   g_buses.clear();
   g_http.clear();
   g_httpHandler = nullptr;
+}
+
+time_t wallClock() { return g_ntp.epochAtBoot + static_cast<time_t>((g_ms - g_bootMs) / 1000); }
+
+void reboot() {
+  // Neustart: RAM weg (Uhr ab jetzt neu ab 1970, Ereignis-Handler, Watchdog, UART),
+  // Flash (NVS), angeschlossene (weiter versorgte) Hardware und der Server bleiben.
+  g_ntp.epochAtBoot = wallClock();   // die echte Uhr läuft weiter
+  g_bootMs = g_ms;
+  g_ntp.configured = false;
+  g_ntp.synced     = false;
+  const bool beginOk = g_eth.beginOk;
+  g_eth = Eth();
+  g_eth.beginOk = beginOk;
+  wifi().connected = false;
+  resetWdt();
+  g_gateway.begun = false;
+  g_rs485.begun   = false;
+  Serial1 = HardwareSerial();
 }
 
 uint32_t millisNow() { return g_ms; }
@@ -98,9 +135,11 @@ Wifi &wifi() {
   static Wifi w;
   return w;
 }
-void wifiApLost() {
+void wifiApLost(uint8_t reason) {
   wifi().connected = false;
-  ethFire(ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  arduino_event_info_t info{};
+  info.wifi_sta_disconnected.reason = reason;
+  for (auto &h : g_eth.handlers) h(ARDUINO_EVENT_WIFI_STA_DISCONNECTED, info);
 }
 
 // --- Watchdog --------------------------------------------------------------------
@@ -112,6 +151,11 @@ std::function<HttpResponse(const HttpRequest &)> &httpHandler() { return g_httpH
 
 // --- Modbus ----------------------------------------------------------------------
 Gateway &gateway() { return g_gateway; }
+Rs485 &rs485() { return g_rs485; }
+
+// --- Gerät -----------------------------------------------------------------------
+Device &device() { return g_device; }
+std::map<std::string, std::map<std::string, std::string>> &nvs() { return g_nvs; }
 
 void ModbusMeterSim::setU32(uint8_t fc, uint16_t addr, uint32_t v, Order o) {
   const uint16_t hi = static_cast<uint16_t>(v >> 16), lo = static_cast<uint16_t>(v & 0xFFFF);
@@ -261,17 +305,79 @@ wl_status_t WiFiClass::begin(const char *ssid, const char *password) {
     w.connected = true;
     sim::ethFire(ARDUINO_EVENT_WIFI_STA_CONNECTED);
     sim::ethFire(ARDUINO_EVENT_WIFI_STA_GOT_IP);
+  } else {
+    sim::wifiApLost(WIFI_REASON_NO_AP_FOUND);   // wie der Treiber: Suche erfolglos
   }
   return WL_DISCONNECTED;
 }
 bool WiFiClass::disconnect() {
   auto &w = sim::wifi();
   w.disconnects++;
-  if (w.connected) sim::wifiApLost();
+  if (w.connected) sim::wifiApLost(WIFI_REASON_ASSOC_LEAVE);
   return true;
 }
+int8_t WiFiClass::RSSI() {
+  sim::wifi().rssiCalls++;
+  return -60;
+}
+const char *STAClass::disconnectReasonName(wifi_err_reason_t reason) {
+  switch (reason) {
+    case WIFI_REASON_ASSOC_LEAVE:    return "ASSOC_LEAVE";
+    case WIFI_REASON_BEACON_TIMEOUT: return "BEACON_TIMEOUT";
+    case WIFI_REASON_NO_AP_FOUND:    return "NO_AP_FOUND";
+    case WIFI_REASON_AUTH_FAIL:      return "AUTH_FAIL";
+    default:                         return "UNSPECIFIED";
+  }
+}
 IPAddress WiFiClass::localIP() { return IPAddress(192, 168, 2, 77); }
-bool hostedHasUpdate() { return sim::wifi().c6UpdateDue; }
+void hostedGetHostVersion(uint32_t *major, uint32_t *minor, uint32_t *patch) {
+  *major = sim::wifi().hostVersion[0]; *minor = sim::wifi().hostVersion[1]; *patch = sim::wifi().hostVersion[2];
+}
+void hostedGetSlaveVersion(uint32_t *major, uint32_t *minor, uint32_t *patch) {
+  *major = sim::wifi().slaveVersion[0]; *minor = sim::wifi().slaveVersion[1]; *patch = sim::wifi().slaveVersion[2];
+}
+
+// --- Serial1, Gerät, NVS ---------------------------------------------------------------
+void HardwareSerial::begin(unsigned long b, uint32_t c, int8_t rx, int8_t tx) {
+  begun = true; baud = b; config = c; rxPin = rx; txPin = tx; starts++;
+}
+
+esp_err_t esp_efuse_mac_get_default(uint8_t *mac) {
+  memcpy(mac, sim::g_device.mac, 6);
+  return 0;
+}
+uint32_t esp_random() {   // xorshift32: reproduzierbar, für Nonce und claim_token ausreichend
+  uint32_t &x = sim::g_device.random;
+  x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+  return x;
+}
+int64_t esp_timer_get_time() { return static_cast<int64_t>(sim::g_ms - sim::g_bootMs) * 1000; }
+
+bool Preferences::begin(const char *ns, bool readOnly) {
+  ns_ = ns ? ns : "";
+  readOnly_ = readOnly;
+  return !ns_.empty();
+}
+String Preferences::getString(const char *key, const String &def) {
+  auto &m = sim::g_nvs[ns_];
+  auto it = m.find(key);
+  return it == m.end() ? def : String(it->second);
+}
+size_t Preferences::putString(const char *key, const char *value) {
+  if (readOnly_ || ns_.empty()) return 0;
+  sim::g_nvs[ns_][key] = value ? value : "";
+  return strlen(value ? value : "");
+}
+uint32_t Preferences::getUInt(const char *key, uint32_t def) {
+  auto &m = sim::g_nvs[ns_];
+  auto it = m.find(key);
+  return it == m.end() ? def : static_cast<uint32_t>(std::stoul(it->second));
+}
+size_t Preferences::putUInt(const char *key, uint32_t value) {
+  if (readOnly_ || ns_.empty()) return 0;
+  sim::g_nvs[ns_][key] = std::to_string(value);
+  return 4;
+}
 
 // --- Watchdog --------------------------------------------------------------------
 esp_err_t esp_task_wdt_init(const esp_task_wdt_config_t *cfg) {
@@ -313,23 +419,29 @@ bool HTTPClient::begin(NetworkClientSecure &client, const char *url) {
   url_      = url ? url : "";
   tls_      = true;
   insecure_ = client.insecure;
+  caBundle_ = client.caBundle;
   return urlUsable(url);
 }
 void HTTPClient::addHeader(const String &name, const String &value) {
   headers_[name.str()] = value.str();
 }
 
-int HTTPClient::POST(const String &payload) {
+int HTTPClient::send(const char *method, const std::string &body) {
   sim::HttpRequest req;
+  req.method      = method;
   req.url         = url_;
+  req.headers     = headers_;
   req.contentType = headers_["Content-Type"];
   req.apiKey      = headers_["X-Api-Key"];
-  req.body        = payload.str();
+  req.userAgent   = userAgent_;
+  req.body        = body;
   req.tls         = tls_;
   req.insecure    = insecure_;
+  req.caBundle    = caBundle_;
+  req.reuse       = reuse_;
   req.atMs        = sim::g_ms;
   sim::g_http.push_back(req);
-  if (!sim::g_httpDump.empty()) {
+  if (!sim::g_httpDump.empty() && req.method == "POST") {
     if (FILE *f = fopen(sim::g_httpDump.c_str(), "ab")) {
       fprintf(f, "%s\n", req.body.c_str());
       fclose(f);
@@ -390,6 +502,41 @@ static ModbusMessage errorMessage(uint8_t id, uint8_t fc, Error e) {
   return ModbusMessage({id, static_cast<uint8_t>(fc | 0x80), static_cast<uint8_t>(e)});
 }
 
+// Antwort eines erreichbaren Zählers (gemeinsam für TCP-Gateway und RTU).
+static ModbusMessage meterResponse(sim::ModbusMeterSim &m, uint8_t serverID, FunctionCode fc,
+                                   uint16_t addr, uint16_t count) {
+  std::vector<uint8_t> d = {serverID, static_cast<uint8_t>(fc), static_cast<uint8_t>(2 * count)};
+  for (uint16_t i = 0; i < count; i++) {
+    auto r = m.regs.find((uint32_t(fc) << 16) | uint16_t(addr + i));
+    if (r == m.regs.end()) return errorMessage(serverID, fc, ILLEGAL_DATA_ADDRESS);
+    d.push_back(static_cast<uint8_t>(r->second >> 8));
+    d.push_back(static_cast<uint8_t>(r->second & 0xFF));
+  }
+  if (m.shortResponse) d.pop_back();
+  return ModbusMessage(d);
+}
+
+void ModbusClientRTU::begin(HardwareSerial &serial, int, uint32_t) {
+  serial_ = &serial;
+  sim::g_rs485.begun  = true;
+  sim::g_rs485.rtsPin = rtsPin_;
+}
+
+ModbusMessage ModbusClientRTU::syncRequest(uint32_t, uint8_t serverID, FunctionCode fc,
+                                           uint16_t addr, uint16_t count) {
+  sim::Rs485 &bus = sim::g_rs485;
+  sim::g_gateway.requests.push_back({serverID, static_cast<uint8_t>(fc), addr, count, sim::g_ms});
+  auto it = sim::g_gateway.meters.find(serverID);
+  const bool heard = serial_ != nullptr && serial_->begun && bus.wired &&
+                     serial_->baud == bus.meterBaud && serial_->config == bus.meterConfig;
+  if (!heard || it == sim::g_gateway.meters.end() || !it->second.responds) {
+    sim::advance(timeoutMs_);          // niemand antwortet (oder nur Zeichensalat): Timeout
+    return errorMessage(serverID, fc, TIMEOUT);
+  }
+  sim::advance(bus.latencyMs);
+  return meterResponse(it->second, serverID, fc, addr, count);
+}
+
 ModbusMessage ModbusClientTCP::syncRequest(uint32_t, uint8_t serverID, FunctionCode fc,
                                            uint16_t addr, uint16_t count) {
   sim::Gateway &g = sim::g_gateway;
@@ -412,16 +559,7 @@ ModbusMessage ModbusClientTCP::syncRequest(uint32_t, uint8_t serverID, FunctionC
   }
 
   sim::advance(g.latencyMs);
-  sim::ModbusMeterSim &m = it->second;
-  std::vector<uint8_t> d = {serverID, static_cast<uint8_t>(fc), static_cast<uint8_t>(2 * count)};
-  for (uint16_t i = 0; i < count; i++) {
-    auto r = m.regs.find((uint32_t(fc) << 16) | uint16_t(addr + i));
-    if (r == m.regs.end()) return errorMessage(serverID, fc, ILLEGAL_DATA_ADDRESS);
-    d.push_back(static_cast<uint8_t>(r->second >> 8));
-    d.push_back(static_cast<uint8_t>(r->second & 0xFF));
-  }
-  if (m.shortResponse) d.pop_back();
-  return ModbusMessage(d);
+  return meterResponse(it->second, serverID, fc, addr, count);
 }
 
 // --- OneWire (Byte-Ebene, gegen die simulierten DS18B20) ----------------------------

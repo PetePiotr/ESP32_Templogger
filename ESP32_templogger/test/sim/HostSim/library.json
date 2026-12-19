@@ -1,7 +1,7 @@
 {
   "name": "HostSim",
-  "version": "0.1.0",
-  "description": "Host-Simulation fuer die Tests (env:native): Ersatz fuer Arduino-Core, ETH, HTTPClient, eModbus, Task-Watchdog und OneWire mit simulierten DS18B20. NUR fuer Tests, nie fuer den ESP32 bauen.",
+  "version": "0.2.0",
+  "description": "Host-Simulation fuer die Tests (env:native): Ersatz fuer Arduino-Core, ETH, WiFi, HTTPClient, Preferences, mbedtls (HMAC-SHA256), eModbus (TCP und RTU), Task-Watchdog und OneWire mit simulierten DS18B20; simulierter Energielogger-Server (el_server.h). NUR fuer Tests, nie fuer den ESP32 bauen.",
   "frameworks": "*",
   "platforms": "native"
 }

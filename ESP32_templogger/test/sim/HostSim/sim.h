@@ -8,20 +8,24 @@
 //    - Ethernet:   ethLinkUp() / ethLinkDown() lösen die Core-Ereignisse aus
 //    - WLAN:       wifi() mit Treiber (ESP32-C6) und Access Point, wifiApLost()
 //    - 1-Wire:     addSensor(pin, ...) legt einen DS18B20 an einen Bus
-//    - Modbus:     gateway() mit Zählern (Unit-ID -> Register) und Fehlern
-//    - HTTP:       jeder POST landet in httpRequests(); Antwort über httpHandler()
+//    - Modbus:     gateway() mit Zählern (Unit-ID -> Register) und Fehlern;
+//                  dieselben Zähler hängen auch am RS485-Bus (rs485(), Modbus RTU)
+//    - HTTP:       jede Anfrage landet in httpRequests(); Antwort über httpHandler()
+//    - Gerät:      MAC, Zufallszahlen, NVS-Flash (nvs()), HMAC-SHA256
 //    - Watchdog:   wdt() merkt sich die längste Lücke zwischen zwei Resets
 //  reset() setzt den gesamten Zustand zurück (in setUp() jedes Tests aufrufen).
+//  reboot() simuliert einen Neustart: Uhr läuft weiter, NVS und Hardware bleiben.
 // =============================================================================
 #pragma once
 #include "Arduino.h"
-#include "ModbusClientTCP.h"
+#include "ModbusClient.h"
 #include "Network.h"
 
 namespace sim {
 
 // --- Uhr, Log ------------------------------------------------------------------
 void reset(uint32_t startMs = 1000);
+void reboot();
 std::string &serialLog();
 bool logContains(const char *text);
 void setEcho(bool on);   // Serial-Ausgaben zusätzlich auf stdout
@@ -38,6 +42,9 @@ struct Ntp {
 };
 Ntp &ntp();
 uint32_t bootMs();
+// Echte Uhrzeit (Unix-Sekunden), unabhängig davon, ob das Gerät schon synchron ist:
+// die Uhr des simulierten Servers.
+time_t wallClock();
 
 // --- Ethernet --------------------------------------------------------------------
 struct Eth {
@@ -55,16 +62,18 @@ void ethLinkDown();   // DISCONNECTED
 struct Wifi {
   bool        driverOk     = true;    // false: ESP-Hosted startet nicht
   bool        apAvailable  = true;    // false: begin() läuft, aber keine Verbindung
-  bool        c6UpdateDue  = false;   // hostedHasUpdate()
+  uint32_t    hostVersion[3]  = {2, 0, 13};   // ESP-Hosted, das der Core erwartet
+  uint32_t    slaveVersion[3] = {2, 0, 13};   // Firmware des ESP32-C6 (0.0.0 = nicht abfragbar)
   bool        connected    = false;
   int         beginCalls   = 0;
+  int         rssiCalls    = 0;       // Aufrufe von WiFi.RSSI() (je ein SDIO-Aufruf zum C6)
   int         disconnects  = 0;
   int         setPinsCalls = 0;
   int8_t      pins[7]      = {};
   std::string ssid, password, hostname;
 };
 Wifi &wifi();
-void wifiApLost();    // DISCONNECTED
+void wifiApLost(uint8_t reason = WIFI_REASON_BEACON_TIMEOUT);    // DISCONNECTED
 
 // --- Task-Watchdog ---------------------------------------------------------------
 struct Wdt {
@@ -80,9 +89,15 @@ Wdt &wdt();
 
 // --- HTTP ------------------------------------------------------------------------
 struct HttpRequest {
-  std::string url, contentType, apiKey, body;
-  bool        tls = false, insecure = false;
-  uint32_t    atMs = 0;           // Zeitpunkt des POST (simulierte millis)
+  std::string method;             // "GET" oder "POST"
+  std::string url, contentType, apiKey, userAgent, body;
+  std::map<std::string, std::string> headers;
+  bool        tls = false, insecure = false, caBundle = false, reuse = true;
+  uint32_t    atMs = 0;           // Zeitpunkt der Anfrage (simulierte millis)
+  std::string header(const std::string &name) const {
+    auto it = headers.find(name);
+    return it == headers.end() ? std::string() : it->second;
+  }
 };
 struct HttpResponse {
   int         code = 200;
@@ -120,6 +135,31 @@ struct Gateway {
   std::vector<ModbusRequestLog> requests;
 };
 Gateway &gateway();
+
+// --- RS485-Bus (Modbus RTU über Serial1) ----------------------------------------
+// Die Zähler sind dieselben wie in gateway().meters. Ein Zähler antwortet nur, wenn
+// Serial1 mit seiner Baudrate und seinem Format läuft und die Leitung angeschlossen ist.
+struct Rs485 {
+  uint32_t meterBaud   = 9600;
+  uint32_t meterConfig = SERIAL_8N1;
+  bool     wired       = true;       // false = A/B vertauscht oder Wandler ohne Strom
+  uint32_t latencyMs   = 40;         // Telegramm hin und zurück bei 9600 Baud
+  bool     begun       = false;      // ModbusClientRTU::begin() aufgerufen
+  int8_t   rtsPin      = -2;         // DE/RE-Pin, wie dem Client übergeben
+};
+Rs485 &rs485();
+
+// --- Gerät: MAC, Zufall, NVS, Kryptografie ------------------------------------------
+struct Device {
+  uint8_t  mac[6]     = {0x30, 0xED, 0xA0, 0xD6, 0x5A, 0x0E};
+  uint32_t random     = 0x12345678;  // Zustand des Pseudozufallsgenerators (esp_random)
+  bool     hmacFails  = false;       // mbedtls_md_hmac() meldet einen Fehler
+};
+Device &device();
+// NVS-Flash: Namensraum -> (Schlüssel -> Wert als Text)
+std::map<std::string, std::map<std::string, std::string>> &nvs();
+// Hex von HMAC-SHA256(key, message), zum Prüfen der Signatur im simulierten Server.
+std::string hmacSha256Hex(const std::string &key, const std::string &message);
 
 // --- 1-Wire / DS18B20 ------------------------------------------------------------
 struct SimDS18B20 {

@@ -150,13 +150,15 @@ void test_esp32c6_startet_nicht() {
   net.begin();
   runFor(net, DELAY_MS + RETRY_MS + 1000);
   TEST_ASSERT_EQUAL_INT(2, sim::wifi().beginCalls);
-  TEST_ASSERT_TRUE(sim::logContains("FEHLER: WLAN nicht gestartet"));
+  TEST_ASSERT_TRUE(sim::logContains("WLAN-Verbindung nicht gestartet"));
   TEST_ASSERT_FALSE(net.isOnline());
 
   sim::ethLinkUp();
   runFor(net, 100);
   TEST_ASSERT_TRUE(net.isOnline());
-  TEST_ASSERT_EQUAL_INT(0, sim::wifi().disconnects);   // war nie aktiv
+  // Der Treiber könnte noch verbinden; mit Ethernet wird er deshalb ausdrücklich getrennt.
+  TEST_ASSERT_EQUAL_INT(1, sim::wifi().disconnects);
+  TEST_ASSERT_FALSE(sim::wifi().connected);
 }
 
 // Fall 9: Fallback aktiviert, aber SSID vergessen: laut melden, WLAN bleibt aus.
@@ -170,12 +172,54 @@ void test_leere_ssid_schaltet_fallback_ab() {
 
 // Fall 10: Firmware des ESP32-C6 älter als vom Core erwartet: Hinweis im Log.
 void test_veraltete_c6_firmware_wird_gemeldet() {
-  sim::wifi().c6UpdateDue = true;
+  sim::wifi().slaveVersion[0] = 1;
   EthernetConnection net(makeConfig());
   net.begin();
   runFor(net, DELAY_MS + 1000);
-  TEST_ASSERT_TRUE(sim::logContains("Firmware des ESP32-C6"));
+  TEST_ASSERT_TRUE(sim::logContains("ESP32-C6 hat ESP-Hosted 1.0.13, der Core erwartet 2.0.13"));
   TEST_ASSERT_TRUE(net.isOnline());
+}
+
+// Fall 11: Sehr alte C6-Firmware antwortet gar nicht auf die Versionsabfrage.
+void test_c6_firmware_nicht_abfragbar_wird_gemeldet() {
+  sim::wifi().slaveVersion[0] = sim::wifi().slaveVersion[1] = sim::wifi().slaveVersion[2] = 0;
+  EthernetConnection net(makeConfig());
+  net.begin();
+  runFor(net, DELAY_MS + 1000);
+  TEST_ASSERT_TRUE(sim::logContains("Firmware des ESP32-C6 nicht abfragbar"));
+}
+
+// Fall 12: Falsches Passwort: Grund und Hinweis im Log, Passwort selbst nie.
+void test_falsches_passwort_wird_erklaert() {
+  sim::wifi().apAvailable = false;
+  EthernetConnection net(makeConfig());
+  net.begin();
+  runFor(net, DELAY_MS + 1000);
+  sim::wifiApLost(WIFI_REASON_AUTH_FAIL);
+  TEST_ASSERT_TRUE(sim::logContains("Grund 202 (AUTH_FAIL) – Anmeldung abgelehnt – Passwort prüfen"));
+  TEST_ASSERT_TRUE(sim::logContains("Grund 201 (NO_AP_FOUND) – SSID nicht gefunden"));
+  TEST_ASSERT_FALSE(sim::logContains("geheim"));
+}
+
+// Fall 13: Das WLAN-Signal für die Diagnose kostet je Abfrage einen SDIO-Aufruf zum
+// ESP32-C6. Es wird zwischengespeichert und höchstens alle 10 s neu gelesen, nicht
+// bei jedem loop() (alle 10 ms). Über Ethernet wird es gar nicht abgefragt.
+void test_wlan_signal_wird_selten_abgefragt() {
+  EthernetConnection net(makeConfig());
+  net.begin();
+  sim::ethLinkUp();
+  runFor(net, 60000);
+  TEST_ASSERT_EQUAL_INT(0, sim::wifi().rssiCalls);
+  TEST_ASSERT_EQUAL_INT(0, net.wifiRssi());
+
+  sim::ethLinkDown();
+  runFor(net, DELAY_MS + 1000);            // jetzt über WLAN
+  TEST_ASSERT_TRUE(net.usingWifi());
+  const int before = sim::wifi().rssiCalls;
+  runFor(net, 60000);                      // 6000 loop()-Durchläufe
+  for (int i = 0; i < 1000; i++) net.wifiRssi();
+  TEST_ASSERT_INT_WITHIN(1, 6, sim::wifi().rssiCalls - before);
+  TEST_ASSERT_EQUAL_INT(-60, net.wifiRssi());
 }
 
 int main() {
@@ -190,5 +234,8 @@ int main() {
   RUN_TEST(test_esp32c6_startet_nicht);
   RUN_TEST(test_leere_ssid_schaltet_fallback_ab);
   RUN_TEST(test_veraltete_c6_firmware_wird_gemeldet);
+  RUN_TEST(test_c6_firmware_nicht_abfragbar_wird_gemeldet);
+  RUN_TEST(test_falsches_passwort_wird_erklaert);
+  RUN_TEST(test_wlan_signal_wird_selten_abgefragt);
   return UNITY_END();
 }
