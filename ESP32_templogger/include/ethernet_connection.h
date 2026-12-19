@@ -42,7 +42,9 @@ public:
 
   bool isOnline() const { return ethUp_.load() || wifiUp_.load(); }
   bool usingWifi() const { return !ethUp_.load() && wifiUp_.load(); }
-  int  wifiRssi() const;    // dBm, nur sinnvoll bei usingWifi()
+  // dBm, nur sinnvoll bei usingWifi(). Zwischengespeichert: loop() fragt das Signal
+  // höchstens alle RSSI_REFRESH_MS beim ESP32-C6 ab (jede Abfrage ist ein Aufruf über SDIO).
+  int  wifiRssi() const { return usingWifi() ? rssiDbm_ : 0; }
   // Uhrzeit gilt als gültig, sobald sie nach dem 01.01.2024 liegt (NTP erfolgreich).
   bool timeValid() const;
 
@@ -56,6 +58,7 @@ private:
   // So lange darf ein Verbindungsaufbau (Anmeldung + DHCP) dauern, bevor er als
   // gescheitert gilt und neu gestartet wird.
   static constexpr uint32_t ATTEMPT_TIMEOUT_MS = 30000;
+  static constexpr uint32_t RSSI_REFRESH_MS    = 10000;
 
   Config            cfg_;
   std::atomic<bool> ethUp_{false};
@@ -70,4 +73,7 @@ private:
   std::atomic<bool> wifiBusy_{false};        // Verbindungsaufbau läuft (bis IP oder Trennung)
   uint32_t          ethLastUpMs_ = 0;        // zuletzt Ethernet gesehen (ab Start)
   uint32_t          wifiLastAttemptMs_ = 0;
+  int               rssiDbm_ = 0;            // letzter Wert von WiFi.RSSI()
+  uint32_t          rssiReadMs_ = 0;
+  bool              rssiValid_ = false;      // rssiDbm_ gehört zur aktuellen Verbindung
 };

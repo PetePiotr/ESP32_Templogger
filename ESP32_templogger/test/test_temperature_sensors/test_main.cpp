@@ -5,7 +5,6 @@
 //  Jeder Test beschreibt einen realen Fall an der Heizungsanlage.
 // =============================================================================
 #include <unity.h>
-#include <ArduinoJson.h>
 #include "sim.h"
 #include "temperature_sensors.h"
 
@@ -17,30 +16,48 @@ static TemperatureSensors::Config makeConfig(uint8_t buses = 2) {
   return {PINS, buses, g_map, g_mapCount, 12, -40.0f, 110.0f, 5.0f};
 }
 
-static void nameSensor(const sim::SimDS18B20 &s, const char *name) {
-  g_map[g_mapCount].name = name;
+// Fühler in SENSOR_MAP eintragen: Schlüssel im Energielogger statt temp_<ROM-ID>.
+static void nameSensor(const sim::SimDS18B20 &s, const char *key) {
+  g_map[g_mapCount].key = key;
   memcpy(g_map[g_mapCount].rom, s.rom, 8);
   g_mapCount++;
 }
 
-// Ein Zyklus: readInto() in ein frisches JSON, als Text serialisieren und –
-// wie bei der API – wieder einlesen ("c" steht als Rohtext im Dokument).
-struct Cycle {
-  uint16_t    n = 0;
-  std::string json;
-  JsonDocument parsed;
-  JsonObjectConst find(const std::string &rom) const {
-    for (JsonObjectConst o : parsed["temperatures"].as<JsonArrayConst>())
-      if (rom == o["sensor"].as<const char *>()) return o;
-    return JsonObjectConst();
+// Ein gemeldeter Wert, wie er in die Warteschlange ginge.
+struct Value {
+  bool        found = false;
+  std::string key, address, text;   // text = Zahl im JSON (formatReadingValue)
+  double      c = 0.0;
+};
+
+// Ein Zyklus: read() in eine Senke, die alle Werte mitschreibt.
+struct Cycle : public ReadingSink {
+  explicit Cycle(const TemperatureSensors &t) : src(t) {}
+  void add(uint16_t sensor, double value, uint8_t digits) override {
+    Value v;
+    const SensorInfo info = src.sensorInfo(sensor);
+    v.found   = true;
+    v.key     = info.key;
+    v.address = info.address;
+    v.c       = value;
+    char num[24];
+    formatReadingValue(value, digits, num, sizeof(num));
+    v.text = num;
+    values.push_back(v);
+    json += "\"" + v.key + "\":" + v.text + ",";
   }
+  Value find(const std::string &rom) const {
+    for (const Value &v : values) if (v.address == rom) return v;
+    return Value();
+  }
+  const TemperatureSensors &src;
+  uint16_t           n = 0;
+  std::vector<Value> values;
+  std::string        json;   // "schlüssel":wert, ... (Rohtext der Zahlen)
 };
 static Cycle runCycle(TemperatureSensors &t) {
-  Cycle c;
-  JsonDocument doc;
-  c.n = t.readInto(doc["temperatures"].to<JsonArray>());
-  serializeJson(doc, c.json);
-  deserializeJson(c.parsed, c.json);
+  Cycle c(t);
+  c.n = t.read(c);
   return c;
 }
 
@@ -66,21 +83,21 @@ void test_zwoelf_sensoren_an_zwei_bussen() {
 
   TemperatureSensors t(makeConfig());
   t.begin();
-  TEST_ASSERT_EQUAL_UINT16(12, t.expectedCount());
+  TEST_ASSERT_EQUAL_UINT16(12, t.sensorCount());
 
   Cycle c = runCycle(t);
   TEST_ASSERT_EQUAL_UINT16(12, c.n);
   TEST_ASSERT_EQUAL_UINT32(0, t.errorCount());
   for (int i = 0; i < 12; i++) {
-    JsonObjectConst o = c.find(s[i]->romHex());
-    TEST_ASSERT_FALSE_MESSAGE(o.isNull(), s[i]->romHex().c_str());
-    TEST_ASSERT_EQUAL_DOUBLE(sim::quantize12(temps[i]), o["c"].as<double>());
-    if (i < 10) TEST_ASSERT_EQUAL_STRING(names[i], o["name"].as<const char *>());
-    else        TEST_ASSERT_TRUE(o["name"].isNull());
+    const Value o = c.find(s[i]->romHex());
+    TEST_ASSERT_TRUE_MESSAGE(o.found, s[i]->romHex().c_str());
+    TEST_ASSERT_EQUAL_DOUBLE(sim::quantize12(temps[i]), o.c);
+    if (i < 10) TEST_ASSERT_EQUAL_STRING(names[i], o.key.c_str());
+    else        TEST_ASSERT_EQUAL_STRING(("temp_" + s[i]->romHex()).c_str(), o.key.c_str());
   }
-  // Rohtext: 4 Nachkommastellen, negative Werte korrekt
-  TEST_ASSERT_TRUE(c.json.find("\"c\":62.3125") != std::string::npos);
-  TEST_ASSERT_TRUE(c.json.find("\"c\":-12.3125") != std::string::npos);
+  // Rohtext: Vielfache von 0,0625 exakt, negative Werte korrekt
+  TEST_ASSERT_TRUE(c.json.find("\"T01_VL_Kessel\":62.3125,") != std::string::npos);
+  TEST_ASSERT_TRUE(c.json.find(":-12.3125,") != std::string::npos);
   TEST_MESSAGE(("Beispiel: " + c.json.substr(0, 160) + " ...").c_str());
 }
 
@@ -98,11 +115,11 @@ void test_aufloesung_wird_auf_12_bit_gestellt() {
   TEST_ASSERT_EQUAL_INT(0, b.configWrites);
 
   Cycle c = runCycle(t);
-  TEST_ASSERT_EQUAL_DOUBLE(21.4375, c.find(a.romHex())["c"].as<double>());
+  TEST_ASSERT_EQUAL_DOUBLE(21.4375, c.find(a.romHex()).c);
 }
 
-// Fall 3: Eine Messung muss die volle Wandlungszeit abwarten (12 bit: bis 750 ms).
-// Zwei Busse werden nacheinander gewandelt.
+// Fall 3: Eine Messung muss die Wandlung abwarten (12 bit: bis 750 ms). Beide Busse
+// wandeln gleichzeitig, die Zeit fällt also nur einmal an.
 void test_wandlungszeit_wird_abgewartet() {
   sim::addSensor(20, 0x21, 50.0);
   sim::addSensor(21, 0x22, 50.0);
@@ -112,8 +129,8 @@ void test_wandlungszeit_wird_abgewartet() {
   Cycle c = runCycle(t);
   const uint32_t dt = millis() - t0;
   TEST_ASSERT_EQUAL_UINT16(2, c.n);
-  TEST_ASSERT_UINT32_WITHIN(150, 2 * 620, dt);   // 2 Busse x 620 ms Wandlung
-  TEST_ASSERT_EQUAL_DOUBLE(50.0, c.find(sim::bus(20).sensors[0].romHex())["c"].as<double>());
+  TEST_ASSERT_UINT32_WITHIN(60, 620, dt);   // 620 ms Wandlung, beide Busse parallel
+  TEST_ASSERT_EQUAL_DOUBLE(50.0, c.find(sim::bus(20).sensors[0].romHex()).c);
 }
 
 // Fall 4: Wackelkontakt -> Original-DS18B20 startet neu und liefert den
@@ -129,7 +146,7 @@ void test_einschaltwert_original_sensor_wird_verworfen() {
   Cycle c = runCycle(t);
   TEST_ASSERT_EQUAL_UINT16(0, c.n);
   TEST_ASSERT_EQUAL_UINT32(1, t.errorCount());
-  TEST_ASSERT_FALSE(c.json.find("85.0000") != std::string::npos);
+  TEST_ASSERT_FALSE(c.json.find(":85,") != std::string::npos);
   TEST_ASSERT_TRUE(sim::logContains("keine Antwort/CRC"));
 
   TEST_ASSERT_EQUAL_UINT16(1, runCycle(t).n);    // nächster Zyklus wieder gültig
@@ -159,7 +176,7 @@ void test_echte_85_grad_im_vorlauf_werden_akzeptiert() {
     s.tempC = v;
     Cycle c = runCycle(t);
     TEST_ASSERT_EQUAL_UINT16_MESSAGE(1, c.n, "85 °C nach stetigem Anstieg verworfen");
-    TEST_ASSERT_EQUAL_DOUBLE(v, c.find(s.romHex())["c"].as<double>());
+    TEST_ASSERT_EQUAL_DOUBLE(v, c.find(s.romHex()).c);
   }
   TEST_ASSERT_EQUAL_UINT32(0, t.errorCount());
 }
@@ -190,8 +207,8 @@ void test_sensor_abgeklemmt_und_wieder_angeschlossen() {
   b.connected = false;
   Cycle c = runCycle(t);
   TEST_ASSERT_EQUAL_UINT16(1, c.n);
-  TEST_ASSERT_FALSE(c.find(a.romHex()).isNull());
-  TEST_ASSERT_TRUE(c.find(b.romHex()).isNull());
+  TEST_ASSERT_TRUE(c.find(a.romHex()).found);
+  TEST_ASSERT_FALSE(c.find(b.romHex()).found);
   TEST_ASSERT_EQUAL_UINT32(1, t.errorCount());
 
   b.connected = true;
@@ -218,9 +235,23 @@ void test_ein_bus_kurzgeschlossen_anderer_arbeitet() {
   sim::addSensor(21, 0x92, 31.0);
   TemperatureSensors t(makeConfig());
   t.begin();
-  TEST_ASSERT_EQUAL_UINT16(1, t.expectedCount());
+  TEST_ASSERT_EQUAL_UINT16(1, t.sensorCount());
   TEST_ASSERT_TRUE(sim::logContains("Bus 0 (GPIO 20): 0 Sensor(en)"));
   TEST_ASSERT_EQUAL_UINT16(1, runCycle(t).n);
+}
+
+// Fall 10b: Ein kurzgeschlossener Bus meldet nie "fertig". Die gemeinsame Wartezeit
+// endet trotzdem nach der Wandlungszeit laut Datenblatt (750 ms bei 12 bit).
+void test_kurzschluss_verlaengert_die_messung_nicht() {
+  sim::addSensor(20, 0x93, 30.0);
+  sim::addSensor(21, 0x94, 31.0);
+  TemperatureSensors t(makeConfig());
+  t.begin();
+  sim::bus(20).shorted = true;
+  const uint32_t t0 = millis();
+  Cycle c = runCycle(t);
+  TEST_ASSERT_UINT32_WITHIN(30, 750, millis() - t0);
+  TEST_ASSERT_EQUAL_UINT16(1, c.n);
 }
 
 // Fall 11: Kein Fühler angeschlossen (Pull-up fehlt / Stecker ab).
@@ -230,7 +261,7 @@ void test_keine_sensoren_gefunden() {
   TEST_ASSERT_TRUE(sim::logContains("keine Sensoren gefunden"));
   Cycle c = runCycle(t);
   TEST_ASSERT_EQUAL_UINT16(0, c.n);
-  TEST_ASSERT_EQUAL_STRING("{\"temperatures\":[]}", c.json.c_str());
+  TEST_ASSERT_TRUE(c.values.empty());
 }
 
 // Fall 12: Werte außerhalb des Plausibilitätsfensters -40..110 °C.
@@ -251,7 +282,7 @@ void test_mehr_als_16_sensoren_an_einem_bus() {
   for (int i = 0; i < 18; i++) sim::addSensor(20, 0xB00 + i, 20.0 + i);
   TemperatureSensors t(makeConfig(1));
   t.begin();
-  TEST_ASSERT_EQUAL_UINT16(16, t.expectedCount());
+  TEST_ASSERT_EQUAL_UINT16(16, t.sensorCount());
   TEST_ASSERT_TRUE(sim::logContains("nur die ersten 16"));
   TEST_ASSERT_EQUAL_UINT16(16, runCycle(t).n);
 }
@@ -269,12 +300,12 @@ void test_romfehler_bei_der_suche_wird_wiederholt() {
   a.romErrorsInSearch = 3 + 2;
   TemperatureSensors t(makeConfig(1));
   t.begin();
-  TEST_ASSERT_EQUAL_UINT16(3, t.expectedCount());
+  TEST_ASSERT_EQUAL_UINT16(3, t.sensorCount());
   TEST_ASSERT_TRUE(sim::logContains("uneinheitlich"));
   TEST_ASSERT_EQUAL_UINT8(12, a.resolution());
   Cycle c = runCycle(t);
   TEST_ASSERT_EQUAL_UINT16(3, c.n);
-  TEST_ASSERT_EQUAL_DOUBLE(40.0625, c.find(a.romHex())["c"].as<double>());
+  TEST_ASSERT_EQUAL_DOUBLE(40.0625, c.find(a.romHex()).c);
 }
 
 // Fall 15: Eine ROM-ID ist dauerhaft gestört (z. B. defekter Fühler). Jede Suche
@@ -290,7 +321,7 @@ void test_dauerhaft_gestoerte_rom_meldet_fehlende_fuehler() {
   nameSensor(hinten, "T_hinten");
   TemperatureSensors t(makeConfig(1));
   t.begin();
-  TEST_ASSERT_EQUAL_UINT16(1, t.expectedCount());
+  TEST_ASSERT_EQUAL_UINT16(1, t.sensorCount());
   TEST_ASSERT_FALSE(sim::logContains("T_ok ("));
   TEST_ASSERT_TRUE(sim::logContains("T_defekt ("));
   TEST_ASSERT_TRUE(sim::logContains("T_hinten ("));
@@ -309,7 +340,7 @@ void test_abbruch_in_der_mitte_ohne_doppelte_fuehler() {
   nameSensor(c, "T_c");
   TemperatureSensors t(makeConfig(1));
   t.begin();
-  TEST_ASSERT_EQUAL_UINT16(3, t.expectedCount());
+  TEST_ASSERT_EQUAL_UINT16(3, t.sensorCount());
   TEST_ASSERT_TRUE(sim::logContains("uneinheitlich"));
   TEST_ASSERT_FALSE(sim::logContains("nicht gefunden"));
   TEST_ASSERT_EQUAL_UINT16(3, runCycle(t).n);
@@ -327,6 +358,7 @@ int main() {
   RUN_TEST(test_sensor_abgeklemmt_und_wieder_angeschlossen);
   RUN_TEST(test_bitfehler_im_scratchpad_wird_verworfen);
   RUN_TEST(test_ein_bus_kurzgeschlossen_anderer_arbeitet);
+  RUN_TEST(test_kurzschluss_verlaengert_die_messung_nicht);
   RUN_TEST(test_keine_sensoren_gefunden);
   RUN_TEST(test_unplausible_werte_werden_verworfen);
   RUN_TEST(test_mehr_als_16_sensoren_an_einem_bus);

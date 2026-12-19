@@ -1,5 +1,7 @@
 // =============================================================================
 //  api_check.h  –  Prüft einen Request-Body gegen API_SCHNITTSTELLE.md (v0.3)
+//  Nur noch für die ältere ESPHome-Variante (test_esphome_core); die Arduino-Firmware
+//  prüft el_server.h gegen die Energielogger-Schnittstelle.
 // -----------------------------------------------------------------------------
 //  checkApiBody(body) liefert "" wenn alles stimmt, sonst eine Fehlerliste.
 //  Geprüft werden Feldnamen (keine fehlenden, keine zusätzlichen), Typen,

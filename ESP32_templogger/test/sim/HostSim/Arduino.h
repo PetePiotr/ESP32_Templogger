@@ -67,8 +67,22 @@ inline auto max(A a, B b) -> typename std::common_type<A, B>::type { return a > 
 template <typename T, typename L, typename H>
 inline T constrain(T x, L lo, H hi) { return x < lo ? lo : (x > hi ? hi : x); }
 
-typedef enum { ESP_RST_UNKNOWN = 0, ESP_RST_POWERON = 1 } esp_reset_reason_t;
+// Reset-Gründe wie im ESP-IDF (esp_system.h); die Simulation startet immer mit POWERON.
+typedef enum {
+  ESP_RST_UNKNOWN = 0, ESP_RST_POWERON, ESP_RST_EXT, ESP_RST_SW, ESP_RST_PANIC, ESP_RST_INT_WDT,
+  ESP_RST_TASK_WDT, ESP_RST_WDT, ESP_RST_DEEPSLEEP, ESP_RST_BROWNOUT, ESP_RST_SDIO
+} esp_reset_reason_t;
 inline esp_reset_reason_t esp_reset_reason() { return ESP_RST_POWERON; }
+
+// Pins der Board-Variante waveshare_p4_poe_eth: UART0 = Serieller Monitor (USB-C "UART").
+static const uint8_t TX = 37;
+static const uint8_t RX = 38;
+
+// UART-Formate wie im Arduino-ESP32-Core (HardwareSerial.h)
+#define SERIAL_8N1 0x800001c
+#define SERIAL_8E1 0x800001e
+#define SERIAL_8O1 0x800001f
+#define SERIAL_8N2 0x800003c
 
 // --- String (Teilmenge der Arduino-Klasse, intern std::string) ---------------
 class String {
@@ -111,5 +125,21 @@ public:
   void print(const String &s) { print(s.c_str()); }
   void println(const char *s = "") { print(s); print("\n"); }
   void println(const String &s) { println(s.c_str()); }
+  void flush() {}
 };
 extern SimSerial Serial;
+
+// --- Serial1: UART zum RS485-Wandler. Merkt sich nur die Einstellungen; die
+// Telegramme simuliert ModbusClientRTU gegen sim::rs485().
+class HardwareSerial {
+public:
+  void begin(unsigned long baud, uint32_t config = SERIAL_8N1, int8_t rxPin = -1, int8_t txPin = -1);
+  void end() { begun = false; }
+  void flush() {}
+  bool          begun  = false;
+  unsigned long baud   = 0;
+  uint32_t      config = 0;
+  int8_t        rxPin = -1, txPin = -1;
+  int           starts = 0;   // Anzahl begin()
+};
+extern HardwareSerial Serial1;

@@ -10,6 +10,12 @@
 #  Bauen:      esphome compile heizung01.yaml
 #  Flashen:    esphome run heizung01.yaml        (erstmals per USB, danach OTA)
 #
+#  ÄLTERE VARIANTE (Referenz): spricht noch die Python-API nach
+#  API_SCHNITTSTELLE.md v0.3 mit X-Api-Key an, NICHT den Energielogger
+#  (Anmeldung, HMAC-Signatur, Warteschlange). Die Beispielregister sind die eines
+#  Eastron SDM630 (dreiphasig); verbaut ist ein SDM230. Aktuelle Firmware: src/
+#  (Arduino/PlatformIO, Version siehe include/config.h).
+#
 #  Werte mit  >>> ANPASSEN <<<  vor dem ersten Einsatz prüfen.
 #  Geheimnisse (API-Key, URL, OTA-Passwort) stehen in secrets.yaml.
 # =============================================================================
