@@ -2,7 +2,8 @@
 //  temperature_sensors.cpp  –  Implementierung von TemperatureSensors
 // -----------------------------------------------------------------------------
 //  Ablauf je Zyklus (read):
-//    1. Wandlung auf allen Bussen starten und abwarten (750 ms bei 12 bit)
+//    1. Wandlung auf allen Bussen gleichzeitig starten und gemeinsam abwarten
+//       (750 ms bei 12 bit, unabhängig von der Zahl der Busse)
 //    2. Jeden beim Start gefundenen Sensor auslesen, prüfen, gültige Werte melden
 //
 //  Prüfungen je Wert (rejectReason):
@@ -103,6 +104,9 @@ void TemperatureSensors::begin() {
     // Wartezeit, die requestTemperatures() blockiert (750 ms bei 12 bit).
     // Geschrieben wird nur bei Abweichung (kein unnötiger EEPROM-Zyklus).
     dallas_[b]->setResolution(cfg_.resolutionBits);
+    // requestTemperatures() soll nicht blockieren: read() startet die Wandlung
+    // auf allen Bussen und wartet danach einmal für alle zusammen.
+    dallas_[b]->setWaitForConversion(false);
 
     // Sensoren selbst suchen statt getDeviceCount()/getAddress(i): Stört ein
     // Bitfehler die Suche in dallas.begin(), zählt die Bibliothek zu wenige
@@ -135,8 +139,20 @@ void TemperatureSensors::begin() {
 }
 
 uint16_t TemperatureSensors::read(ReadingSink &out) {
-  for (uint8_t b = 0; b < cfg_.busCount && b < MAX_BUSES; b++) {
-    dallas_[b]->requestTemperatures();   // wartet die Wandlungszeit ab
+  const uint8_t buses = min(cfg_.busCount, MAX_BUSES);
+  uint16_t waitMs = 0;
+  for (uint8_t b = 0; b < buses; b++) {
+    dallas_[b]->requestTemperatures();   // startet nur die Wandlung (setWaitForConversion(false))
+    waitMs = max(waitMs, dallas_[b]->millisToWaitForConversion());
+  }
+  // Warten, bis alle Busse fertig melden, höchstens die Wandlungszeit laut Datenblatt.
+  // Ein Bus ohne Antwort (Kurzschluss) verlängert die Wartezeit also nicht.
+  const uint32_t start = millis();
+  while (millis() - start < waitMs) {
+    bool done = true;
+    for (uint8_t b = 0; b < buses && done; b++) done = dallas_[b]->isConversionComplete();
+    if (done) break;
+    delay(10);
   }
 
   uint16_t ok = 0;

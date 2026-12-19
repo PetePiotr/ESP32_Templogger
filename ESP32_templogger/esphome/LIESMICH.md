@@ -3,6 +3,12 @@
 Firmware 2.0.0-esphome · geprüft mit **ESPHome 2026.9.1** (`esphome config` und
 Code-Erzeugung; der Compilerlauf für den ESP32-P4 steht noch aus)
 
+> **Ältere Variante, nur als Referenz.** Diese ESPHome-Firmware spricht die frühere
+> Python-API (`API_SCHNITTSTELLE.md` v0.3, `X-Api-Key`) an, nicht den Energielogger.
+> Anmeldung im Portal, HMAC-signierter Upload und Warteschlange gibt es nur in der
+> Arduino-Variante (`src/`, ab Firmware 0.5.0). Die Registerbeispiele in `heizung01.yaml`
+> gehören zu einem Eastron SDM630; verbaut ist ein SDM230 (Register siehe `include/config.h`).
+
 Gleiche Aufgabe wie die Arduino-Variante im Projektordner (bleibt als Referenz erhalten):
 alle 10 s Temperaturen und Zählerwerte messen und **sofort** als ein JSON-Request
 (`API_SCHNITTSTELLE.md` v0.3, unverändert) an die Python-API senden. Kein Zwischenspeicher.
@@ -11,7 +17,7 @@ alle 10 s Temperaturen und Zählerwerte messen und **sofort** als ein JSON-Reque
 
 | | Arduino (src/) | ESPHome (esphome/) |
 | --- | --- | --- |
-| Stromzähler | Modbus TCP über LAN-Gateway | **Modbus RTU direkt** über Waveshare TTL-RS485 (C) |
+| Stromzähler | Modbus RTU direkt (Standard) oder TCP über LAN-Gateway | **Modbus RTU direkt** über Waveshare TTL-RS485 (C) |
 | Fühler finden | automatisch beim Start | ROM-Adresse je Fühler in der YAML (steht nach dem ersten Start im Log) |
 | Ablauf/JSON | Klassen in `src/` | eigene Komponente `components/daq_push` (C++) |
 | 1-Wire, Modbus, Ethernet, NTP, HTTP | Bibliotheken | ESPHome-Bausteine `dallas_temp`, `modbus_controller`, `ethernet`, `sntp`, `http_request` |

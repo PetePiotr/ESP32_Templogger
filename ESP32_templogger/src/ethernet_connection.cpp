@@ -52,6 +52,15 @@ void EthernetConnection::loop() {
     Serial.println("[NET] NTP-Synchronisation gestartet");
   }
   if (cfg_.wifiEnabled) updateWifiFallback();
+
+  // WLAN-Signal für die Diagnose selten abfragen statt bei jedem Upload-Check.
+  if (!usingWifi()) {
+    rssiValid_ = false;
+  } else if (!rssiValid_ || millis() - rssiReadMs_ >= RSSI_REFRESH_MS) {
+    rssiDbm_    = WiFi.RSSI();
+    rssiReadMs_ = millis();
+    rssiValid_  = true;
+  }
 }
 
 void EthernetConnection::updateWifiFallback() {
@@ -143,8 +152,6 @@ void EthernetConnection::stopWifi() {
   wifiUp_   = false;
   wifiBusy_ = false;
 }
-
-int EthernetConnection::wifiRssi() const { return usingWifi() ? WiFi.RSSI() : 0; }
 
 bool EthernetConnection::timeValid() const {
   return time(nullptr) > 1704067200;   // 01.01.2024 00:00 UTC

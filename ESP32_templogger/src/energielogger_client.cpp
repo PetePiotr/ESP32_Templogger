@@ -285,6 +285,13 @@ void EnergieloggerClient::handleDiscoveryResponse(int code, const std::string &r
   } else if (code == 429) {
     Serial.println("[EL] Anmeldung: zu viele Anfragen (429) – warte 5 Minuten");
     nextMs_ = now + 300000UL;
+  } else if (phase_ == Phase::Pending && code >= 400 && code < 500) {
+    // Nicht in der Schnittstelle vorgesehen (z. B. 404, wenn der Server die Anmeldung
+    // nicht mehr kennt): nicht endlos weiter abfragen, sondern neu per POST anmelden.
+    Serial.printf("[EL] Anmeldung: unerwartet HTTP %d beim Abfragen – melde neu an\n", code);
+    phase_ = Phase::Register;
+    failures_++;
+    waitForRetry(failures_, DISCOVERY_RETRY_S, 4);
   } else {
     if (code > 0) Serial.printf("[EL] Anmeldung: HTTP %d: %.200s\n", code, response.c_str());
     failures_++;
